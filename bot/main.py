@@ -91,7 +91,7 @@ def kb(chat_id: int | None = None) -> dict:
     promo = kv_get(f"promo:{chat_id}") if chat_id else None
     if promo:
         url += "&promo=" + promo
-    return {"keyboard": [[{"text": BTN_APP, "web_app": {"url": url}, "style": "danger"}],   # danger = красная кнопка
+    return {"keyboard": [[{"text": BTN_APP, "web_app": {"url": url}, "style": "primary"}],
                          [{"text": BTN_CHANNEL}, {"text": BTN_CHAT}],
                          [{"text": BTN_STEPS}, {"text": BTN_CONTRACT}],
                          [{"text": BTN_REVIEWS}, {"text": BTN_CONTACTS}]],
@@ -99,15 +99,13 @@ def kb(chat_id: int | None = None) -> dict:
 
 
 WELCOME = (
-    "Здравствуйте! Это бот <b>ПрямойАвтоИмпорт</b> — привозим автомобили под заказ из Китая, Кореи и Японии.\n\n"
-    "🚗 <b>Каталог и подбор</b> — машины в наличии у наших партнёров в Китае с фото и ценой до Уссурийска или заявка на подбор под ваш запрос\n"
-    "📢 <b>Наш канал</b> — подборки, кейсы, новости\n"
-    "💬 <b>Наш чат</b> — общение с клиентами и командой\n"
-    "📋 <b>Этапы работы</b> — как проходит покупка\n"
-    "📄 <b>Образец договора</b> — наш агентский договор\n"
-    "⭐ <b>Отзывы</b> — что говорят клиенты\n"
-    "📍 <b>Контакты</b> — где мы находимся и как связаться\n\n"
-    "Выбирайте кнопками ниже 👇 или просто напишите вопрос — его получит менеджер."
+    "Здравствуйте! Это <b>Прямой Автоимпорт</b>. Привозим автомобили из Китая, Кореи и Японии.\n\n"
+    "🚗 <b>Уже выбираете машину?</b>\n"
+    "Откройте «Каталог и подбор». Там есть фото, пробег и ориентировочная цена до Уссурийска. "
+    "Сохраните понравившиеся варианты или сравните две машины.\n\n"
+    "<b>Нужна другая модель?</b>\n"
+    "Нажмите «Подобрать авто» в каталоге. Укажите модель или бюджет и город доставки.\n\n"
+    "Вопрос можно написать прямо сюда. Его получит менеджер."
 )
 
 CONTACTS = (
@@ -514,7 +512,20 @@ async def on_webapp(chat_id: int, user: dict, raw: str):
     try:
         d = json.loads(raw)
     except Exception:
-        await report("мини-приложение прислало не JSON", raw[:500], chat_id)
+        d = None
+    # Принимаем и предыдущую версию формы. Не пересылаем сырые поля в отчёт об ошибке.
+    valid = isinstance(d, dict) and d.get("kind") in ("car", "search")
+    if valid:
+        valid = (all(isinstance(d.get(k), str) and d[k].strip() for k in ("name", "phone", "contact"))
+                 and d["contact"] in CONTACT_LABEL and isinstance(d.get("promo", ""), str)
+                 and len(re.sub(r"\D", "", d["phone"])) in (10, 11))
+    if valid:
+        car = d.get("car")
+        valid = (isinstance(car, dict) and bool(car.get("lot")) and bool(car.get("title"))
+                 if d["kind"] == "car" else isinstance(car, str))
+    if not valid:
+        await send(chat_id, "Не получилось прочитать заявку. Проверьте телефон и отправьте её ещё раз "
+                           "или напишите менеджеру прямо сюда.", reply_markup=kb(chat_id))
         return
     e = lambda v: html.escape(str(v))
     is_car = d.get("kind") == "car"
@@ -537,6 +548,10 @@ async def on_webapp(chat_id: int, user: dict, raw: str):
                          ("colors", "Цвета"), ("budget", "Бюджет"), ("city", "Город доставки")]:
             if d.get(k):
                 lines.append(f"{label}: {e(d[k])}")
+    if is_car and d.get("city"):
+        lines.append(f"Город доставки: {e(d['city'])}")
+    if d.get("comment"):
+        lines.append(f"Пожелания: {e(d['comment'])}")
     lines += ["", f"Имя: {e(d.get('name', ''))}", f"Телефон: {e(d.get('phone', ''))}",
               f"Связь: {e(CONTACT_LABEL.get(d.get('contact'), d.get('contact', '')))}"
               + (f" (@{e(user['username'])})" if d.get("contact") == "tg" and user.get("username") else ""),
@@ -547,8 +562,13 @@ async def on_webapp(chat_id: int, user: dict, raw: str):
     sent = await send(LEADS_CHAT_ID, "\n".join(lines), parse_mode="HTML")
     kv_set(f"relay:{LEADS_CHAT_ID}:{sent['message_id']}", chat_id)
     how = {"tg": "здесь, в Telegram", "wa": "в WhatsApp", "call": "по телефону"}.get(d.get("contact"), "")
-    await send(chat_id, f"Заявка №{lead_id} отправлена менеджеру — он свяжется с вами {how} в ближайшее время. "
-                        "Если появятся вопросы, пишите сюда.", reply_markup=kb(chat_id))
+    subject = d["car"]["title"] if is_car else (d.get("car") or "Подбор автомобиля")
+    detail = "Проверим наличие и уточним стоимость" if is_car else "Уточним пожелания к машине"
+    if d.get("city"):
+        detail += f" и обсудим доставку ({d['city']})"
+    await send(chat_id, f"Заявка №{lead_id} у менеджера.\n{subject}\n\n"
+                        f"{detail}. Свяжемся с вами {how}.\n"
+                        "Если хотите что-то добавить, напишите сюда.", reply_markup=kb(chat_id))
     save_msg(chat_id, "system", f"заявка №{lead_id} ({kind})")
 
 
