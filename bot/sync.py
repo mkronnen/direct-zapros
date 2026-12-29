@@ -63,34 +63,106 @@ def brand_model(s: str) -> tuple[str, str]:
     return p[0], (p[1] if len(p) > 1 else '')
 
 
+class CatalogFormatError(ValueError):
+    """Ошибка формата, которую можно показать отправителю файла."""
+
+
+# Сопоставляем только известные названия. Цена в $ и просто «Цена»
+# не могут заменять юани. Первая метка каждого поля используется в подсказке.
+_HEADERS = {
+    'url': ('Ссылка на сайт', 'Ссылка', 'Ссылка на автомобиль', 'Ссылка на авто',
+            'Ссылка на лот', 'URL', 'Link', '链接', '车辆链接'),
+    'car': ('Модель автомобиля', 'Модель авто', 'Модель', 'Марка и модель',
+            'Марка модель', 'Car model', 'Model', '车型'),
+    'lot': ('Номер', 'Номер лота', 'Лот', 'Номер автомобиля', 'Lot', 'Lot No', '编号'),
+    'color': ('Цвет кузова', 'Цвет', 'Color', 'Colour', '颜色', '车身颜色'),
+    'trim': ('Конфигурация', 'Комплектация', 'Версия', 'Trim', '配置'),
+    'date': ('Год выпуска', 'Дата выпуска', 'Год производства', 'Год', 'Year', '出厂日期'),
+    'km': ('Пробег', 'Пробег км', 'Пробег в км', 'Mileage', 'Mileage km', '里程', '行驶里程'),
+    'cond': ('Состояние автомобиля', 'Состояние авто', 'Состояние', 'Condition', '车况'),
+    'test': ('Триангуляция (тройной тест)', 'Тройной тест', 'Триангуляция', 'Тройная проверка'),
+    'hp': ('Л.с.', 'Мощность л.с.', 'Мощность двигателя л.с.', 'HP', '马力'),
+    'price': ('Цена RMB', 'Цена в RMB', 'Цена CNY', 'Цена в CNY', 'Цена в юанях',
+              'Цена юань', 'Цена юани', 'Цена юаней', 'RMB', 'CNY', 'Price RMB', 'Price CNY',
+              '人民币价格', '价格人民币'),
+}
+
+
+def _label(value) -> str:
+    text = cell_str(value).casefold().replace('ё', 'е')
+    return re.sub(r'[\W_]+', '', text.replace('№', 'номер'))
+
+
+_FIELD = {_label(alias): key for key, names in _HEADERS.items() for alias in names}
+
+
+def _header(rows: list[list]) -> tuple[int, dict[str, int]]:
+    # Ищем строку с наибольшим числом знакомых полей, пропуская примечания.
+    best = {}
+    duplicates = set()
+    index = 0
+    for i, row in enumerate(rows):
+        fields, repeated = {}, set()
+        for col, value in enumerate(row):
+            key = _FIELD.get(_label(value))
+            if key is None:
+                continue
+            if key in fields:
+                repeated.add(key)
+            fields[key] = col
+        if len(fields) > len(best):
+            best, duplicates, index = fields, repeated, i
+        if len(best) == len(_HEADERS):
+            break
+    if len(best) < 3:
+        raise CatalogFormatError(
+            'Не нашёл заголовки на первом листе. Проверьте, что в одной строке есть '
+            '«Ссылка на сайт», «Модель автомобиля», «Номер», «Цена RMB» и остальные поля выгрузки.')
+    missing = [names[0] for key, names in _HEADERS.items() if key not in best]
+    if missing:
+        raise CatalogFormatError('Не нашёл столбцы в строке ' + str(index + 1) + ' — ' + ', '.join(missing) + '.')
+    if duplicates:
+        labels = ', '.join(_HEADERS[k][0] for k in _HEADERS if k in duplicates)
+        raise CatalogFormatError('Несколько столбцов для одного поля — ' + labels + '. Оставьте по одному.')
+    return index, best
+
+
+def _whole_number(value: str, field: str, line: int, minimum: int) -> int:
+    # Не записываем ноль вместо нераспознанных цены или пробега.
+    number = re.sub(r'\s+', '', value)
+    if not re.fullmatch(r'[0-9]{1,12}(?:[.,]0+)?', number):
+        raise CatalogFormatError(f'Строка {line}. Проверьте поле «{field}». Ожидается целое число.')
+    result = int(re.split(r'[.,]', number)[0])
+    if result < minimum:
+        raise CatalogFormatError(f'Строка {line}. Проверьте поле «{field}».')
+    return result
+
+
 def parse_excel(data: bytes, filename: str) -> list[dict]:
     rows = read_rows(data, filename)
+    header, columns = _header(rows)
     out = []
-    for r in rows:
-        if len(r) < 11:
+    for line, row in enumerate(rows[header + 1:], start=header + 2):
+        values = {key: cell_str(row[i]) if i < len(row) else '' for key, i in columns.items()}
+        url = values['url']
+        # Как и раньше, без ссылки поставщика автомобиль в каталог не включаем.
+        if 'avtomir' not in url.lower():
             continue
-        url = cell_str(r[0])
-        if 'avtomir' not in url:
-            continue
-        brand, model = brand_model(cell_str(r[1]))
-        ds = cell_str(r[5]).lower()
+        if not values['lot'] or not values['car']:
+            raise CatalogFormatError(f'Строка {line}. Проверьте номер лота и модель автомобиля.')
+        brand, model = brand_model(values['car'])
+        ds = values['date'].lower()
         y = re.search(r'20\d\d', ds)
         if not y:
-            continue
+            raise CatalogFormatError(f'Строка {line}. Не удалось распознать год выпуска.')
         mon = next((v for k, v in MON.items() if k in ds), 1)
-        hp = re.search(r'\d+', cell_str(r[9]))
-        try:
-            price = int(float(cell_str(r[10]).replace(' ', '').replace(',', '.')))
-        except ValueError:
-            price = 0
-        try:
-            km = int(float(cell_str(r[6]).replace(' ', '')))
-        except ValueError:
-            km = 0
+        hp = re.search(r'\d+', values['hp'])
+        price = _whole_number(values['price'], 'Цена RMB', line, 1)
+        km = _whole_number(values['km'], 'Пробег', line, 0)
         out.append(dict(
-            lot=cell_str(r[2]), url=url.replace('https://', 'http://'), brand=brand, model=model,
-            trim=re.sub(r'\s+', ' ', cell_str(r[4])), color=cell_str(r[3]).replace(' /', '/').replace('Чёрный', 'Черный'),
-            made=f"{y.group()}-{mon:02d}-01", km=km, cond=cell_str(r[7]), test=cell_str(r[8]),
+            lot=values['lot'], url=url.replace('https://', 'http://'), brand=brand, model=model,
+            trim=re.sub(r'\s+', ' ', values['trim']), color=values['color'].replace(' /', '/').replace('Чёрный', 'Черный'),
+            made=f"{y.group()}-{mon:02d}-01", km=km, cond=values['cond'], test=values['test'],
             hp=int(hp.group()) if hp else '', price=price))
     return out
 

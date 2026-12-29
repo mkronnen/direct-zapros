@@ -250,9 +250,13 @@ async def sync_start(chat_id: int, doc: dict):
     try:
         f = await tg("getFile", file_id=doc["file_id"])
         raw = (await http.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}")).content
-        rows = sync.parse_excel(raw, doc.get("file_name", "x.xlsx"))
+        try:
+            rows = sync.parse_excel(raw, doc.get("file_name", "x.xlsx"))
+        except sync.CatalogFormatError as exc:
+            await edit(f"⚠️ {e(str(exc))}\nТаблица не изменена. Исправьте файл и отправьте его заново.")
+            return
         if not rows:
-            await edit("Не нашёл в файле ни одной машины. Это тот же формат, что присылают китайцы (ссылка на сайт в первой колонке)?")
+            await edit("Не нашёл машин со ссылками поставщика. Проверьте столбец «Ссылка на сайт» и отправьте файл заново. Таблица не изменена.")
             return
         await edit(f"📥 В файле {len(rows)} машин. Сверяю с таблицей и проверяю сайт…")
         diff = await sheet_call({"action": "diff", "lots": [r["lot"] for r in rows]})
